@@ -6,6 +6,7 @@ from .rag import (
     BaseRetriever,
     IndexRecord,
     get_bm25_naive,
+    get_hyde_rag,
     get_naive_rag,
 )
 
@@ -16,5 +17,6 @@ __all__ = [
     "HuggingFaceEmbedder",
     "IndexRecord",
     "get_bm25_naive",
+    "get_hyde_rag",
     "get_naive_rag",
 ]

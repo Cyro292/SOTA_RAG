@@ -9,7 +9,7 @@ from pathlib import Path
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.db import SQLiteDatabase
+from src.db import FaissDatabase
 from src.search.embeddings import HuggingFaceEmbedder
 from src.search.rag import IndexRecord, get_naive_rag
 
@@ -26,7 +26,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("query", nargs="?", default="How does retrieval work?")
     parser.add_argument("--dataset", type=Path, default=Path("datasets/example.csv"))
     parser.add_argument("--name", default="example")
-    parser.add_argument("--database", type=Path, default=Path("indices/naive.sqlite3"))
+    parser.add_argument("--database", type=Path, default=Path("indices/naive.faiss"))
     parser.add_argument("--limit", type=int, default=3)
     return parser.parse_args()
 
@@ -34,9 +34,9 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     args.database.parent.mkdir(parents=True, exist_ok=True)
-    database = SQLiteDatabase(args.database, args.name)
+    database = FaissDatabase(args.database, args.name)
     try:
-        embedder = HuggingFaceEmbedder()
+        embedder = HuggingFaceEmbedder("sentence-transformers/all-MiniLM-L6-v2")
         indexer, retriever = get_naive_rag(embedder, database)
         indexed = indexer.load_or_index(read_records(args.dataset))
         results = retriever.retrieve(args.query, args.limit)

@@ -1,9 +1,8 @@
 """BM25 document indexing."""
 
-import re
 from collections.abc import Iterable
 
-from src.db import BaseDatabase
+from src.db import BM25sDatabase
 
 from .base import BaseIndexer, IndexRecord
 
@@ -11,12 +10,8 @@ from .base import BaseIndexer, IndexRecord
 class BM25Indexer(BaseIndexer):
     """Store tokenized records for BM25 retrieval."""
 
-    def __init__(self, database: BaseDatabase) -> None:
+    def __init__(self, database: BM25sDatabase) -> None:
         self.database = database
-
-    def tokenize(self, text: str) -> list[str]:
-        """Return lowercase alphanumeric terms."""
-        return re.findall(r"\w+", text.lower())
 
     def index(self, records: Iterable[IndexRecord]) -> int:
         """Store records and their BM25 term lengths."""
@@ -28,12 +23,10 @@ class BM25Indexer(BaseIndexer):
                 raise ValueError("record field 'id' must be a non-empty string")
             if not isinstance(content, str):
                 raise TypeError("record field 'text' must be a string")
-            tokens = self.tokenize(content)
             metadata = {
                 key: value for key, value in record.items() if key not in {"id", "text"}
             }
-            metadata["term_count"] = len(tokens)
-            self.database.index(document_id, content, (), metadata)
+            self.database.index(document_id, content, metadata)
             count += 1
         return count
 

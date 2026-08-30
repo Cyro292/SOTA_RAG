@@ -10,3 +10,6 @@ dist/
 build/
 *.egg-info/
 *.sqlite3
+*.faiss
+*.faiss.json
+*.bm25.json

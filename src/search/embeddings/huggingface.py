@@ -20,7 +20,7 @@ class HuggingFaceEmbedder(BaseEmbeddingModel):
 
     def __init__(
         self,
-        model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
+        model_name: str,
     ) -> None:
         module = import_module("sentence_transformers")
         model_class = cast(type[_SentenceTransformer], module.SentenceTransformer)
