@@ -1,0 +1,4 @@
+id,text,source
+doc-1,Retrieval-augmented generation combines search with language generation,example
+doc-2,SQLite is a lightweight database stored in a single local file,example
+doc-3,Pandas provides tabular data structures and CSV loading tools,example

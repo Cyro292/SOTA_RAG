@@ -1,0 +1,7 @@
+{
+  "include": ["src"],
+  "exclude": ["venv", ".venv"],
+  "typeCheckingMode": "strict",
+  "venvPath": ".",
+  "venv": "venv"
+}
