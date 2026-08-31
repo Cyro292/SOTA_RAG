@@ -8,6 +8,8 @@ type Document = dict[str, Any]
 type Vector = tuple[float, ...]
 type MultiVector = tuple[Vector, ...]
 type MultiVectorRecord = tuple[str, str, MultiVector, dict[str, Any] | None]
+type GraphNode = dict[str, Any]
+type GraphEdge = dict[str, Any]
 
 
 class BaseDatabase(ABC):
@@ -97,4 +99,49 @@ class MultiVectorDatabase(EmbeddingDatabase):
         token_limit: int,
     ) -> list[Document]:
         """Return documents ranked by token-level MaxSim."""
+        raise NotImplementedError
+
+
+class GraphDatabase(MultiVectorDatabase):
+    """Store vector documents together with graph nodes and edges."""
+
+    @abstractmethod
+    def upsert_node(
+        self,
+        node_id: str,
+        kind: str,
+        name: str,
+        description: str,
+        metadata: dict[str, Any] | None,
+    ) -> None:
+        """Create or replace one graph node."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def upsert_edge(
+        self,
+        edge_id: str,
+        source_id: str,
+        target_id: str,
+        description: str,
+        keywords: tuple[str, ...],
+        weight: float,
+        metadata: dict[str, Any] | None,
+    ) -> None:
+        """Create or replace one directed graph edge."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_node(self, node_id: str) -> GraphNode | None:
+        """Return one graph node."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_nodes(self, kind: str | None = None) -> list[GraphNode]:
+        """Return graph nodes, optionally filtered by kind."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_edges(self, node_id: str | None = None) -> list[GraphEdge]:
+        """Return all edges or edges adjacent to one node."""
         raise NotImplementedError

@@ -10,8 +10,8 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.db import FaissDatabase
-from src.search.embeddings import HuggingFaceEmbedder
-from src.search.rag import IndexRecord, get_naive_rag
+from src.rag import IndexRecord, get_naive_rag
+from src.rag.encoding import HuggingFaceEncoder
 
 
 def read_records(path: Path) -> Iterable[IndexRecord]:
@@ -36,9 +36,15 @@ def main() -> None:
     args.database.parent.mkdir(parents=True, exist_ok=True)
     database = FaissDatabase(args.database, args.name)
     try:
-        embedder = HuggingFaceEmbedder("sentence-transformers/all-MiniLM-L6-v2")
-        indexer, retriever = get_naive_rag(embedder, database)
-        indexed = indexer.load_or_index(read_records(args.dataset))
+        encoder = HuggingFaceEncoder("sentence-transformers/all-MiniLM-L6-v2")
+        indexer, retriever = get_naive_rag(
+            read_records(args.dataset),
+            database,
+            encoder,
+            args.limit,
+            64,
+        )
+        indexed = indexer.load_or_index()
         results = retriever.retrieve(args.query, args.limit)
         status = f"Indexed {indexed} documents" if indexed else f"Loaded index {args.name!r}"
         print(status)

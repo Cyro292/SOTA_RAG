@@ -1,7 +1,8 @@
 {
-  "include": ["src"],
+  "include": ["src", "scripts"],
   "exclude": ["venv", ".venv"],
   "typeCheckingMode": "strict",
+  "reportMissingTypeStubs": false,
   "venvPath": ".",
   "venv": "venv"
 }

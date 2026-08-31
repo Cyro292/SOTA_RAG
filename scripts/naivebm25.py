@@ -9,7 +9,7 @@ from pathlib import Path
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.search.rag import IndexRecord, get_bm25_naive
+from src.rag import IndexRecord, get_bm25_naive_rag
 
 
 def read_records(path: Path) -> Iterable[IndexRecord]:
@@ -30,8 +30,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    indexer, retriever = get_bm25_naive(args.name)
-    indexed = indexer.load_or_index(read_records(args.dataset))
+    indexer, retriever = get_bm25_naive_rag(read_records(args.dataset), args.name)
+    indexed = indexer.load_or_index()
     results = retriever.retrieve(args.query, args.limit)
     status = f"Indexed {indexed} documents" if indexed else f"Loaded index {args.name!r}"
     print(status)

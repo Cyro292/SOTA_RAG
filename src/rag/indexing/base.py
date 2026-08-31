@@ -1,8 +1,10 @@
 """Interface for dense-vector indexing."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from typing import Any
+
+from src.db import BaseDatabase
 
 type IndexRecord = Mapping[str, Any]
 
@@ -10,9 +12,15 @@ type IndexRecord = Mapping[str, Any]
 class BaseIndexer(ABC):
     """Abstract interface for indexing records."""
 
+    @property
     @abstractmethod
-    def index(self, records: Iterable[IndexRecord]) -> int:
-        """Index records and return the number processed."""
+    def database(self) -> BaseDatabase:
+        """Return the database populated by this indexer."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def index(self) -> int:
+        """Index the configured dataset and return the number processed."""
         raise NotImplementedError
 
     @abstractmethod
@@ -21,8 +29,6 @@ class BaseIndexer(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def load_or_index(
-        self, records: Iterable[IndexRecord]
-    ) -> int:
-        """Load an index, creating it from records only when absent."""
+    def load_or_index(self) -> int:
+        """Load an index, creating it from the configured dataset when absent."""
         raise NotImplementedError

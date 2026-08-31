@@ -12,13 +12,21 @@ from .base import BaseIndexer, IndexRecord
 class BM25Indexer(BaseIndexer):
     """Store tokenized records for BM25 retrieval."""
 
-    def __init__(self, database: BM25sDatabase) -> None:
-        self.database = database
+    def __init__(
+        self, records: Iterable[IndexRecord], database: BM25sDatabase
+    ) -> None:
+        self.records = records
+        self._database = database
 
-    def index(self, records: Iterable[IndexRecord]) -> int:
+    @property
+    def database(self) -> BM25sDatabase:
+        """Return the BM25 database populated by this indexer."""
+        return self._database
+
+    def index(self) -> int:
         """Store records and their BM25 term lengths."""
         documents: list[tuple[str, str, dict[str, object] | None]] = []
-        for record in tqdm(records, desc="Indexing BM25", unit="doc"):
+        for record in tqdm(self.records, desc="Indexing BM25", unit="doc"):
             document_id = record.get("id")
             content = record.get("text")
             if not isinstance(document_id, str) or not document_id:
@@ -37,8 +45,8 @@ class BM25Indexer(BaseIndexer):
         if not self.database.is_indexed():
             raise KeyError(f"index does not exist: {self.database.name}")
 
-    def load_or_index(self, records: Iterable[IndexRecord]) -> int:
+    def load_or_index(self) -> int:
         """Store records only when the named index does not exist."""
         if self.database.is_indexed():
             return 0
-        return self.index(records)
+        return self.index()

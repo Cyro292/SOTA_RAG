@@ -97,13 +97,31 @@ class FaissDatabase(MultiVectorDatabase):
         query = self._numpy.asarray(vectors, dtype="float32")
         self._faiss.normalize_L2(query)
         candidate_count = min(token_limit, len(self._vector_ids))
-        _, positions = self._index.search(query, candidate_count)
-        candidate_ids = {
-            self._vector_ids[int(position)]
-            for query_positions in positions
-            for position in query_positions
-            if position >= 0
-        }
+        distances, positions = self._index.search(query, candidate_count)
+        approximate_scores: dict[str, list[float]] = {}
+        for query_index, (query_distances, query_positions) in enumerate(
+            zip(distances, positions, strict=True)
+        ):
+            for distance, position in zip(
+                query_distances, query_positions, strict=True
+            ):
+                if position < 0:
+                    continue
+                document_id = self._vector_ids[int(position)]
+                token_scores = approximate_scores.setdefault(
+                    document_id, [-1.0] * len(vectors)
+                )
+                token_scores[query_index] = max(
+                    token_scores[query_index], float(distance)
+                )
+        candidate_ids = [
+            document_id
+            for document_id, _ in sorted(
+                approximate_scores.items(),
+                key=lambda item: sum(item[1]),
+                reverse=True,
+            )[:token_limit]
+        ]
         ranked = sorted(
             (
                 (

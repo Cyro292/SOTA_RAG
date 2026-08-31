@@ -1,4 +1,4 @@
-"""PyTorch implementation of ColBERTv2 token embeddings."""
+"""ColBERTv2 multi-vector encoder."""
 
 import string
 from importlib import import_module
@@ -6,11 +6,11 @@ from typing import Any, cast
 
 from src.db import MultiVector
 
-from .base import BaseMultiVectorEmbeddingModel
+from .base import BaseEncoder
 
 
-class ColBERTv2Embedder(BaseMultiVectorEmbeddingModel):
-    """Load ColBERTv2's BERT encoder and trained projection with PyTorch."""
+class ColBERTv2Encoder(BaseEncoder):
+    """Own the ColBERTv2 model and apply role-specific encoding."""
 
     def __init__(
         self,
@@ -28,47 +28,61 @@ class ColBERTv2Embedder(BaseMultiVectorEmbeddingModel):
         self.query_max_length = query_max_length
         self.document_max_length = document_max_length
         self.device = device
+        self.torch_threads = torch_threads
+        self._loaded = False
+
+    def _load(self) -> None:
+        if self._loaded:
+            return
         self._torch: Any = import_module("torch")
-        self._torch.set_num_threads(torch_threads)
+        self._torch.set_num_threads(self.torch_threads)
         self._torch.set_num_interop_threads(1)
         transformers: Any = import_module("transformers")
         huggingface_hub: Any = import_module("huggingface_hub")
         safetensors: Any = import_module("safetensors")
-
-        self._tokenizer = transformers.AutoTokenizer.from_pretrained(model_name)
-        self._skip_token_ids = {
+        self._tokenizer = transformers.AutoTokenizer.from_pretrained(self.model_name)
+        self._punctuation_token_ids = {
             token_id
             for symbol in string.punctuation
             for token_id in self._tokenizer.encode(symbol, add_special_tokens=False)
         }
-        self._encoder = transformers.BertModel.from_pretrained(model_name).to(device)
-        checkpoint = huggingface_hub.hf_hub_download(model_name, "model.safetensors")
+        self._model = transformers.BertModel.from_pretrained(self.model_name).to(
+            self.device
+        )
+        checkpoint = huggingface_hub.hf_hub_download(
+            self.model_name, "model.safetensors"
+        )
         with safetensors.safe_open(checkpoint, framework="pt", device="cpu") as weights:
             projection_weight = weights.get_tensor("linear.weight")
         self._projection = self._torch.nn.Linear(
             int(projection_weight.shape[1]),
             int(projection_weight.shape[0]),
             bias=False,
-        ).to(device)
+        ).to(self.device)
         self._projection.load_state_dict({"weight": projection_weight})
-        self._encoder.eval()
+        self._model.eval()
         self._projection.eval()
+        self._loaded = True
 
-    def embed_query(self, text: str) -> MultiVector:
-        """Return query token vectors with ColBERT mask-token expansion."""
-        return self._embed(text, "[unused0]", self.query_max_length, True)
+    def encode_query(self, text: str) -> MultiVector:
+        """Encode query tokens with mask-token expansion."""
+        return self._encode(text, "[unused0]", self.query_max_length, True, False)
 
-    def embed_document(self, text: str) -> MultiVector:
-        """Return document token vectors without padding vectors."""
-        return self._embed(text, "[unused1]", self.document_max_length, False)
+    def encode_document(self, text: str) -> MultiVector:
+        """Encode document tokens without padding or punctuation vectors."""
+        return self._encode(
+            text, "[unused1]", self.document_max_length, False, True
+        )
 
-    def _embed(
+    def _encode(
         self,
         text: str,
         marker: str,
         max_length: int,
-        expand_query: bool,
+        expand_padding: bool,
+        remove_punctuation: bool,
     ) -> MultiVector:
+        self._load()
         inputs = self._tokenizer(
             f"{marker} {text}",
             return_tensors="pt",
@@ -78,21 +92,25 @@ class ColBERTv2Embedder(BaseMultiVectorEmbeddingModel):
         )
         input_ids = inputs["input_ids"]
         attention_mask = inputs["attention_mask"]
-        if expand_query:
+        if expand_padding:
             padding = input_ids == self._tokenizer.pad_token_id
             input_ids[padding] = self._tokenizer.mask_token_id
-            attention_mask[padding] = 1
         model_inputs = {
             "input_ids": input_ids.to(self.device),
             "attention_mask": attention_mask.to(self.device),
         }
         with self._torch.no_grad():
-            hidden = self._encoder(**model_inputs).last_hidden_state
+            hidden = self._model(**model_inputs).last_hidden_state
             projected = self._projection(hidden)
             normalized = self._torch.nn.functional.normalize(projected, p=2, dim=2)
-        token_mask = model_inputs["attention_mask"][0].bool()
-        if not expand_query:
-            for token_id in self._skip_token_ids:
+        if expand_padding:
+            token_mask = self._torch.ones_like(
+                model_inputs["attention_mask"][0], dtype=self._torch.bool
+            )
+        else:
+            token_mask = model_inputs["attention_mask"][0].bool()
+        if remove_punctuation:
+            for token_id in self._punctuation_token_ids:
                 token_mask &= model_inputs["input_ids"][0] != token_id
         vectors = normalized[0][token_mask]
         values = cast(list[list[float]], vectors.detach().cpu().tolist())

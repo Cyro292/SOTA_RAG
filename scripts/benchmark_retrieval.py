@@ -5,29 +5,41 @@ import gc
 import logging
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tqdm.auto import tqdm
 
-from datasets import load_dataset
-from src.db import SQLiteDatabase
+from src.db import (
+    FaissIVFPQDatabase,
+    FaissIVFPQGraphDatabase,
+    GraphDatabase,
+    MultiVectorDatabase,
+    SQLiteDatabase,
+    SQLiteGraphDatabase,
+)
 from src.llm import HuggingFaceLanguageModel
-from src.search.embeddings import ColBERTv2Embedder, HuggingFaceEmbedder
-from src.search.rag import (
+from src.rag import (
     BaseIndexer,
     BaseRetriever,
     IndexRecord,
-    get_bm25_naive,
-    get_colbertv2_rag,
-    get_hyde_rag,
+    LiteRAGMode,
+    get_bm25_naive_rag,
+    get_colbertv2_naive_rag,
+    get_hyde_colbertv2_rag,
+    get_hyde_naive_rag,
+    get_lite_rag,
     get_naive_rag,
+    get_tags_colbertv2_rag,
+    get_tags_naive_rag,
 )
+from src.rag.encoding import HuggingFaceEncoder
+from src.rag.entity_matching import NormalizedEntityMatcher
 
 type Query = tuple[str, str]
 type Relevance = dict[str, set[str]]
@@ -43,15 +55,70 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--token-limit", type=int, default=256)
     parser.add_argument("--indexing-batch-size", type=int, default=64)
     parser.add_argument("--database", type=Path, default=Path("indices/benchmark.sqlite3"))
+    parser.add_argument("--backend", choices=("sqlite", "ivfpq"), default="sqlite")
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--colbert-document-length", type=int, default=180)
+    parser.add_argument("--ivf-clusters", type=int, default=256)
+    parser.add_argument("--pq-subquantizers", type=int, default=32)
+    parser.add_argument("--pq-bits", type=int, default=8)
+    parser.add_argument("--ivf-probes", type=int, default=16)
     parser.add_argument("--torch-threads", type=int, default=1)
+    parser.add_argument(
+        "--language-model", default="HuggingFaceTB/SmolLM2-135M-Instruct"
+    )
     parser.add_argument(
         "--methods",
         nargs="+",
-        choices=("bm25", "dense", "hyde", "colbertv2"),
-        default=("bm25", "dense", "hyde", "colbertv2"),
+        choices=(
+            "bm25",
+            "dense",
+            "hyde",
+            "tags",
+            "colbertv2",
+            "colbertv2-hyde",
+            "colbertv2-tags",
+            "literag-local",
+            "literag-global",
+            "literag-hybrid",
+        ),
+        default=("bm25", "dense", "hyde", "colbertv2", "literag-hybrid"),
     )
     parser.add_argument("--rebuild", action="store_true")
     return parser.parse_args()
+
+
+def create_vector_database(
+    args: argparse.Namespace, index_name: str
+) -> MultiVectorDatabase:
+    """Create the selected vector backend for one named index."""
+    if args.backend == "sqlite":
+        return SQLiteDatabase(args.database, index_name)
+    path = args.database.parent / f"{index_name}.faiss"
+    return FaissIVFPQDatabase(
+        str(path),
+        index_name,
+        args.ivf_clusters,
+        args.pq_subquantizers,
+        args.pq_bits,
+        args.ivf_probes,
+    )
+
+
+def create_graph_database(
+    args: argparse.Namespace, index_name: str
+) -> GraphDatabase:
+    """Create a graph database using the selected vector backend."""
+    if args.backend == "sqlite":
+        return SQLiteGraphDatabase(args.database, index_name)
+    path = args.database.parent / f"{index_name}.faiss"
+    return FaissIVFPQGraphDatabase(
+        str(path),
+        index_name,
+        args.ivf_clusters,
+        args.pq_subquantizers,
+        args.pq_bits,
+        args.ivf_probes,
+    )
 
 
 def load_benchmark(
@@ -59,13 +126,21 @@ def load_benchmark(
     query_limit: int,
 ) -> tuple[list[IndexRecord], list[Query], Relevance]:
     """Load a relevance-preserving subset of CQADupStack Android."""
+    datasets: Any = import_module("datasets")
     logger.info("Loading CQADupStack Android corpus")
-    corpus = load_dataset("mteb/cqadupstack-android", "corpus", split="corpus")
-    logger.info("Loading queries and relevance judgments")
-    queries_data = load_dataset(
-        "mteb/cqadupstack-android", "queries", split="queries"
+    corpus = cast(
+        Iterable[Mapping[str, Any]],
+        datasets.load_dataset("mteb/cqadupstack-android", "corpus", split="corpus"),
     )
-    qrels = load_dataset("mteb/cqadupstack-android", split="test")
+    logger.info("Loading queries and relevance judgments")
+    queries_data = cast(
+        Iterable[Mapping[str, Any]],
+        datasets.load_dataset("mteb/cqadupstack-android", "queries", split="queries"),
+    )
+    qrels = cast(
+        Iterable[Mapping[str, Any]],
+        datasets.load_dataset("mteb/cqadupstack-android", split="test"),
+    )
 
     relevance: Relevance = {}
     for row in qrels:
@@ -80,11 +155,15 @@ def load_benchmark(
     eligible_queries.sort(key=lambda query: (len(relevance[query[0]]), query[0]))
     queries = eligible_queries[:query_limit]
     selected_relevance = {query_id: relevance[query_id] for query_id, _ in queries}
-    required_ids = set().union(*selected_relevance.values())
+    required_ids: set[str] = {
+        document_id
+        for relevant_ids in selected_relevance.values()
+        for document_id in relevant_ids
+    }
     if len(required_ids) > document_limit:
         raise ValueError("document limit is smaller than the selected relevant set")
 
-    selected_rows: dict[str, Any] = {}
+    selected_rows: dict[str, Mapping[str, Any]] = {}
     for row in corpus:
         document_id = str(row["_id"])
         if document_id in required_ids:
@@ -159,7 +238,7 @@ def run_method(
         cleared_indexes.add(database.name)
     started = time.perf_counter()
     logger.info("Loading or creating %s index %r", name, database.name)
-    indexed = indexer.load_or_index(iter(records))
+    indexed = indexer.load_or_index()
     indexing_seconds = time.perf_counter() - started if indexed else 0.0
     if indexed:
         logger.info(
@@ -215,17 +294,25 @@ def main() -> None:
     methods: dict[str, Callable[[], tuple[BaseIndexer, BaseRetriever]]] = {}
 
     if "bm25" in args.methods:
-        methods["bm25"] = lambda: get_bm25_naive(f"benchmark-{suffix}")
+        methods["bm25"] = lambda: get_bm25_naive_rag(
+            records, f"benchmark-{suffix}"
+        )
 
     if "dense" in args.methods:
 
         def create_dense() -> tuple[BaseIndexer, BaseRetriever]:
             logger.info("Loading sentence-transformers dense embedding model")
-            embedder = HuggingFaceEmbedder(
+            encoder = HuggingFaceEncoder(
                 "sentence-transformers/all-MiniLM-L6-v2"
             )
-            database = SQLiteDatabase(args.database, dense_index_name)
-            return get_naive_rag(embedder, database)
+            database = create_vector_database(args, dense_index_name)
+            return get_naive_rag(
+                records,
+                database,
+                encoder,
+                args.token_limit,
+                args.indexing_batch_size,
+            )
 
         methods["dense"] = create_dense
 
@@ -233,43 +320,138 @@ def main() -> None:
 
         def create_hyde() -> tuple[BaseIndexer, BaseRetriever]:
             logger.info("Loading dense embedder and HyDE language model")
-            embedder = HuggingFaceEmbedder(
+            encoder = HuggingFaceEncoder(
                 "sentence-transformers/all-MiniLM-L6-v2"
             )
             language_model = HuggingFaceLanguageModel(
-                "HuggingFaceTB/SmolLM2-135M-Instruct",
+                args.language_model,
                 128,
+                True,
+                0.7,
             )
-            database = SQLiteDatabase(args.database, dense_index_name)
-            return get_hyde_rag(
-                embedder,
-                language_model,
+            database = create_vector_database(args, dense_index_name)
+            return get_hyde_naive_rag(
+                records,
                 database,
+                encoder,
+                language_model,
+                args.token_limit,
+                args.indexing_batch_size,
             )
 
         methods["hyde"] = create_hyde
 
+    if "tags" in args.methods:
+
+        def create_tags() -> tuple[BaseIndexer, BaseRetriever]:
+            encoder = HuggingFaceEncoder(
+                "sentence-transformers/all-MiniLM-L6-v2"
+            )
+            language_model = HuggingFaceLanguageModel(
+                args.language_model, 128
+            )
+            database = create_vector_database(args, dense_index_name)
+            return get_tags_naive_rag(
+                records,
+                database,
+                encoder,
+                language_model,
+                5,
+                args.token_limit,
+                args.indexing_batch_size,
+            )
+
+        methods["tags"] = create_tags
+
     if "colbertv2" in args.methods:
 
         def create_colbertv2() -> tuple[BaseIndexer, BaseRetriever]:
-            logger.info("Loading ColBERTv2 model on CPU")
-            embedder = ColBERTv2Embedder(
+            database = create_vector_database(args, colbert_index_name)
+            return get_colbertv2_naive_rag(
+                records,
+                database,
                 "colbert-ir/colbertv2.0",
                 32,
-                180,
-                "cpu",
+                args.colbert_document_length,
+                args.device,
                 args.torch_threads,
-            )
-            logger.info("Using SQLite exact MaxSim for ColBERTv2 token search")
-            database = SQLiteDatabase(args.database, colbert_index_name)
-            return get_colbertv2_rag(
-                embedder,
-                database,
                 args.token_limit,
                 args.indexing_batch_size,
             )
 
         methods["colbertv2"] = create_colbertv2
+
+    if "colbertv2-hyde" in args.methods:
+
+        def create_colbertv2_hyde() -> tuple[BaseIndexer, BaseRetriever]:
+            language_model = HuggingFaceLanguageModel(
+                args.language_model, 128, True, 0.7
+            )
+            database = create_vector_database(args, colbert_index_name)
+            return get_hyde_colbertv2_rag(
+                records,
+                database,
+                language_model,
+                "colbert-ir/colbertv2.0",
+                32,
+                args.colbert_document_length,
+                args.device,
+                args.torch_threads,
+                args.token_limit,
+                args.indexing_batch_size,
+            )
+
+        methods["colbertv2-hyde"] = create_colbertv2_hyde
+
+    if "colbertv2-tags" in args.methods:
+
+        def create_colbertv2_tags() -> tuple[BaseIndexer, BaseRetriever]:
+            language_model = HuggingFaceLanguageModel(
+                args.language_model, 128
+            )
+            database = create_vector_database(args, colbert_index_name)
+            return get_tags_colbertv2_rag(
+                records,
+                database,
+                language_model,
+                5,
+                "colbert-ir/colbertv2.0",
+                32,
+                args.colbert_document_length,
+                args.device,
+                args.torch_threads,
+                args.token_limit,
+                args.indexing_batch_size,
+            )
+
+        methods["colbertv2-tags"] = create_colbertv2_tags
+
+    def create_literag(mode: LiteRAGMode) -> tuple[BaseIndexer, BaseRetriever]:
+        encoder = HuggingFaceEncoder("sentence-transformers/all-MiniLM-L6-v2")
+        language_model = HuggingFaceLanguageModel(
+            args.language_model, 128
+        )
+        database = create_graph_database(args, f"benchmark-literag-{suffix}")
+        return get_lite_rag(
+            records,
+            database,
+            encoder,
+            language_model,
+            NormalizedEntityMatcher(),
+            mode,
+            1200,
+            100,
+            16,
+            64,
+            args.token_limit,
+        )
+
+    if "literag-local" in args.methods:
+        methods["literag-local"] = lambda: create_literag("local")
+    if "literag-global" in args.methods:
+        methods["literag-global"] = lambda: create_literag("global")
+    if "literag-hybrid" in args.methods:
+        methods["literag-hybrid"] = lambda: create_literag("hybrid")
 
     logger.info(
         "Dataset ready: CQADupStack Android with %d documents and %d queries",
@@ -293,16 +475,11 @@ def main() -> None:
         gc.collect()
         logger.info("Released resources for %s", method)
 
-    logger.info("Benchmark summary")
-    logger.info("method       recall@k   mrr@k   latency_ms   index_seconds")
+    print("method       recall@k   mrr@k   latency_ms   index_seconds")
     for result in summary:
-        logger.info(
-            "%-12s %8.4f %7.4f %12.2f %15.2f",
-            result[0],
-            result[1],
-            result[2],
-            result[3],
-            result[4],
+        print(
+            f"{result[0]:<12} {result[1]:8.4f} {result[2]:7.4f} "
+            f"{result[3]:12.2f} {result[4]:15.2f}"
         )
 
 

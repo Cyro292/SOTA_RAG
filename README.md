@@ -21,12 +21,14 @@ The current baseline provides four local retrieval methods behind shared indexin
 │   └── naivereg.py        # Direct embedding example
 └── src/
     ├── db/                # Database contracts, FAISS, and SQLite implementations
-    └── search/
-        ├── embeddings/    # Embedding contracts and Hugging Face implementation
-        └── rag/
-            ├── indexing/  # Indexing contracts and implementations
-            ├── retrieval/ # Retrieval contracts and implementations
-            └── get_rag.py # RAG component factories
+    ├── llm/               # Language-model contracts and implementations
+    ├── modal/             # Remote encoder, LLM, and benchmark services
+    └── rag/
+        ├── encoding/      # Query and document encoder contracts
+        ├── transforming/  # Query text transformations
+        ├── indexing/      # Indexing contracts and implementations
+        ├── retrieval/     # Retrieval contracts and implementations
+        └── get_rag.py     # RAG component factories
 ```
 
 ## Setup
@@ -48,12 +50,16 @@ BaseDatabase
 ├── BM25sDatabase
 └── EmbeddingDatabase
     └── MultiVectorDatabase
+        ├── GraphDatabase
+        │   └── SQLiteGraphDatabase
         ├── SQLiteDatabase
         ├── FaissDatabase
         └── FaissIVFPQDatabase
 ```
 
 `EmbeddingDatabase` supports ordinary single-vector search. `MultiVectorDatabase` additionally stores multiple token vectors per document and ranks multi-vector queries with MaxSim, while remaining compatible with the single-vector naive and HyDE pipelines.
+
+`GraphDatabase` adds graph nodes and directed edges while retaining multi-vector indexing and search. `SQLiteGraphDatabase` stores vectors and graph topology in one named SQLite index.
 
 ## Retrieval Methods
 
@@ -65,21 +71,28 @@ The semantic baseline uses `sentence-transformers/all-MiniLM-L6-v2` to embed doc
 python scripts/naivereg.py "How does retrieval work?"
 ```
 
-Create the components programmatically with a replaceable embedding model and database:
+Create the components with a dataset, encoder, database, and explicit text transformations:
 
 ```python
 from src.db import FaissDatabase
-from src.search.embeddings import HuggingFaceEmbedder
-from src.search.rag import get_naive_rag
+from src.rag import get_naive_rag
+from src.rag.encoding import HuggingFaceEncoder
 
 database = FaissDatabase("indices/semantic.faiss", "example-semantic")
-embedder = HuggingFaceEmbedder("sentence-transformers/all-MiniLM-L6-v2")
-indexer, retriever = get_naive_rag(embedder, database)
+encoder = HuggingFaceEncoder("sentence-transformers/all-MiniLM-L6-v2")
+indexer, retriever = get_naive_rag(
+    records,
+    database,
+    encoder,
+    128,
+    64,
+)
+indexer.index()
 ```
 
 ### HyDE Retrieval
 
-HyDE generates a hypothetical answer passage with `HuggingFaceTB/SmolLM2-135M-Instruct`, embeds that passage, and compares it with the indexed document vectors using exact flat FAISS search.
+[HyDE: Precise Zero-Shot Dense Retrieval without Relevance Labels](https://arxiv.org/abs/2212.10496) generates hypothetical documents and retrieves real documents from their embedding neighborhood. This implementation follows the reference aggregation: it samples eight hypotheses, encodes the original query and hypotheses with the document encoder, and averages the resulting single-vector representations. The default example uses a smaller local language model and MiniLM instead of the paper's InstructGPT and Contriever models.
 
 ```bash
 python scripts/naivehyde.py "How does retrieval work?"
@@ -96,33 +109,93 @@ python scripts/naivebm25.py "SQLite database"
 Create the components programmatically with any supported database:
 
 ```python
-from src.search.rag import get_bm25_naive
+from src.rag import get_bm25_naive_rag
 
-indexer, retriever = get_bm25_naive("example-bm25")
+indexer, retriever = get_bm25_naive_rag(records, "example-bm25")
 ```
 
 ### ColBERTv2 Retrieval
 
-ColBERTv2 encodes each document and query as multiple 128-dimensional token vectors. The ColBERTv2 indexer stores document token vectors in a `MultiVectorDatabase`; the retriever performs FAISS token candidate discovery followed by exact MaxSim ranking.
+[ColBERTv2: Effective and Efficient Retrieval via Lightweight Late Interaction](https://arxiv.org/abs/2112.01488) represents queries and documents with normalized 128-dimensional token vectors and scores them with summed MaxSim. This implementation follows the checkpoint's query/document markers, query mask augmentation, document punctuation masking, and exact MaxSim reranking. A database without `MultiVectorDatabase` support raises an error when given multi-vector output.
 
 ```python
 from src.db import FaissDatabase
-from src.search.embeddings import ColBERTv2Embedder
-from src.search.rag import get_colbertv2_rag
+from src.rag import get_colbertv2_naive_rag
 
 database = FaissDatabase("indices/colbertv2.faiss", "example-colbertv2")
-embedder = ColBERTv2Embedder("colbert-ir/colbertv2.0", 32, 180, "cpu", 1)
-indexer, retriever = get_colbertv2_rag(embedder, database, 128, 64)
+indexer, retriever = get_colbertv2_naive_rag(
+    records,
+    database,
+)
 ```
 
 On macOS, use `SQLiteDatabase` for ColBERTv2 if the installed PyTorch and FAISS wheels report an OpenMP duplicate-runtime error. The benchmark script defaults to SQLite exact MaxSim for this reason; FAISS flat and IVF-PQ remain available on compatible environments.
+
+`FaissIVFPQDatabase` is a generic approximate candidate index, not the paper's centroid-plus-residual compression implementation. It ranks approximate passage candidates by summed per-query-token maxima and then applies exact MaxSim. Use the [official ColBERT repository](https://github.com/stanford-futuredata/ColBERT) when paper-equivalent residual compression is required.
+
+### LightRAG Retrieval
+
+LightRAG chunks documents, extracts entities and relationships with a language model, merges equivalent entities, and combines vector retrieval with graph-neighborhood evidence. Local mode expands entity neighborhoods, global mode retrieves relationship themes, and hybrid mode combines both.
+
+```python
+from src.db import SQLiteGraphDatabase
+from src.rag import NormalizedEntityMatcher, get_lite_rag
+
+database = SQLiteGraphDatabase("indices/lite-rag.sqlite3", "example-lite-rag")
+indexer, retriever = get_lite_rag(
+    records,
+    database,
+    encoder,
+    language_model,
+    NormalizedEntityMatcher(),
+)
+indexer.load_or_index()
+results = retriever.retrieve("How are the organizations connected?", limit=5)
+```
+
+Use `DBpediaEntityMatcher()` instead of `NormalizedEntityMatcher()` to resolve unmatched names to canonical DBpedia resources. It falls back safely when DBpedia is unavailable.
+
+### Modal Encoding
+
+`ModalEncoder` runs any newly constructed encoder in a warm Modal GPU container. Encoders load lazily, so wrapping one does not download or initialize its model locally. Document batches are sent in one remote invocation to avoid per-document network overhead.
+
+Authenticate and deploy the shared encoder service:
+
+```bash
+modal setup
+modal deploy -m src.modal.app
+```
+
+Wrap a dense encoder:
+
+```python
+from src import ModalEncoder
+from src.rag.encoding import HuggingFaceEncoder
+
+encoder = ModalEncoder(
+    HuggingFaceEncoder("sentence-transformers/all-MiniLM-L6-v2")
+)
+```
+
+Wrap ColBERTv2 and select CUDA because the deployed service uses an A10G GPU:
+
+```python
+from src import ModalEncoder
+from src.rag.encoding import ColBERTv2Encoder
+
+encoder = ModalEncoder(
+    ColBERTv2Encoder("colbert-ir/colbertv2.0", 32, 180, "cuda", 1)
+)
+```
+
+The wrapper defaults to the deployed app `sota-rag-encoder` and class `RemoteEncoder`. Modal scales containers to zero when idle and keeps an active encoder warm for five minutes.
 
 ## Persistent Named Indexes
 
 Each database instance is bound to an index name. Both examples use `load_or_index`, so documents are indexed only when that name is absent. Later runs load the existing index and proceed directly to retrieval.
 
 ```python
-indexed_count = indexer.load_or_index(records)
+indexed_count = indexer.load_or_index()
 results = retriever.retrieve("query", limit=5)
 ```
 
