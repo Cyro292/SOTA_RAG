@@ -1,14 +1,15 @@
 """Persistent lexical database powered by bm25s."""
 
 import json
+from collections.abc import Iterable
 from importlib import import_module
 from pathlib import Path
 from typing import Any, cast
 
-from .base import Document
+from .base import BaseDatabase, Document
 
 
-class BM25sDatabase:
+class BM25sDatabase(BaseDatabase):
     """Store documents and rank them with a persisted bm25s index."""
 
     def __init__(self, path: str | Path, name: str) -> None:
@@ -34,11 +35,19 @@ class BM25sDatabase:
         metadata: dict[str, Any] | None = None,
     ) -> None:
         """Create or replace a document and rebuild the BM25 index."""
-        self._documents[document_id] = {
-            "id": document_id,
-            "content": content,
-            "metadata": metadata or {},
-        }
+        self.index_many(((document_id, content, metadata),))
+
+    def index_many(
+        self,
+        records: Iterable[tuple[str, str, dict[str, Any] | None]],
+    ) -> None:
+        """Create or replace documents with one BM25 index rebuild."""
+        for document_id, content, metadata in records:
+            self._documents[document_id] = {
+                "id": document_id,
+                "content": content,
+                "metadata": metadata or {},
+            }
         self._rebuild()
         self._save()
 
@@ -67,7 +76,7 @@ class BM25sDatabase:
             results.append(document)
         return results
 
-    def list(self, limit: int | None = None) -> list[Document]:
+    def list(self, limit: int | None) -> list[Document]:
         """Return documents in insertion order."""
         if limit is not None and limit < 0:
             raise ValueError("limit must be non-negative")

@@ -32,9 +32,12 @@ class FaissIVFPQDatabase(FaissDatabase):
 
         vector_count = int(matrix.shape[0])
         effective_nlist = min(self.nlist, vector_count)
-        minimum_training_size = max(effective_nlist, 2**self.nbits)
-        repetitions = (minimum_training_size + vector_count - 1) // vector_count
-        training = self._numpy.tile(matrix, (repetitions, 1))[:minimum_training_size]
+        minimum_training_size = 39 * max(effective_nlist, 2**self.nbits)
+        if vector_count >= minimum_training_size:
+            training = matrix[:minimum_training_size]
+        else:
+            repetitions = (minimum_training_size + vector_count - 1) // vector_count
+            training = self._numpy.tile(matrix, (repetitions, 1))[:minimum_training_size]
 
         quantizer = self._faiss.IndexFlatIP(dimensions)
         index = self._faiss.IndexIVFPQ(

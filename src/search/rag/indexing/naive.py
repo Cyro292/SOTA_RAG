@@ -1,8 +1,11 @@
 """Naive dense-vector record indexing."""
 
 from collections.abc import Iterable
+from typing import cast
 
-from src.db import BaseDatabase
+from tqdm.auto import tqdm
+
+from src.db import EmbeddingDatabase, MultiVectorDatabase, MultiVectorRecord
 from src.search.embeddings import BaseEmbeddingModel
 
 from .base import BaseIndexer, IndexRecord
@@ -14,7 +17,7 @@ class NaiveIndexer(BaseIndexer):
     def __init__(
         self,
         embedder: BaseEmbeddingModel,
-        database: BaseDatabase,
+        database: EmbeddingDatabase,
     ) -> None:
         self.embedder = embedder
         self.database = database
@@ -22,7 +25,8 @@ class NaiveIndexer(BaseIndexer):
     def index(self, records: Iterable[IndexRecord]) -> int:
         """Index records containing string `id` and `text` fields."""
         count = 0
-        for record in records:
+        multi_vector_records: list[MultiVectorRecord] = []
+        for record in tqdm(records, desc="Indexing dense vectors", unit="doc"):
             document_id = record.get("id")
             content = record.get("text")
             if not isinstance(document_id, str) or not document_id:
@@ -34,8 +38,14 @@ class NaiveIndexer(BaseIndexer):
                 key: value for key, value in record.items() if key not in {"id", "text"}
             }
             vector = self.embedder.embed(content)
-            self.database.index(document_id, content, vector, metadata)
+            if isinstance(self.database, MultiVectorDatabase):
+                multi_vector_records.append((document_id, content, (vector,), metadata))
+            else:
+                self.database.index(document_id, content, vector, metadata)
             count += 1
+        if multi_vector_records:
+            database = cast(MultiVectorDatabase, self.database)
+            database.index_vectors_many(multi_vector_records)
         return count
 
     def load(self) -> None:

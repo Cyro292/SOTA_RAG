@@ -1,6 +1,6 @@
 """Hypothetical Document Embeddings retrieval."""
 
-from src.db import BaseDatabase, Document
+from src.db import Document, EmbeddingDatabase
 from src.llm import BaseLanguageModel
 from src.search.embeddings import BaseEmbeddingModel
 
@@ -14,7 +14,7 @@ class HyDERetriever(BaseRetriever):
         self,
         embedder: BaseEmbeddingModel,
         language_model: BaseLanguageModel,
-        database: BaseDatabase,
+        database: EmbeddingDatabase,
     ) -> None:
         self.embedder = embedder
         self.language_model = language_model

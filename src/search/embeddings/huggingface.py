@@ -12,7 +12,12 @@ from .base import BaseEmbeddingModel
 class _SentenceTransformer(Protocol):
     def __init__(self, model_name: str) -> None: ...
 
-    def encode(self, text: str, *, normalize_embeddings: bool) -> object: ...
+    def encode(
+        self,
+        text: str,
+        normalize_embeddings: bool,
+        show_progress_bar: bool,
+    ) -> object: ...
 
 
 class HuggingFaceEmbedder(BaseEmbeddingModel):
@@ -30,6 +35,10 @@ class HuggingFaceEmbedder(BaseEmbeddingModel):
         """Return a normalized dense vector for text."""
         values = cast(
             Iterable[float],
-            self._model.encode(text, normalize_embeddings=True),
+            self._model.encode(
+                text,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            ),
         )
         return tuple(float(value) for value in values)

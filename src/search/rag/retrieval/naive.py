@@ -1,6 +1,6 @@
 """Naive dense-vector retrieval."""
 
-from src.db import BaseDatabase, Document
+from src.db import Document, EmbeddingDatabase
 from src.search.embeddings import BaseEmbeddingModel
 
 from .base import BaseRetriever
@@ -12,7 +12,7 @@ class NaiveRetriever(BaseRetriever):
     def __init__(
         self,
         embedder: BaseEmbeddingModel,
-        database: BaseDatabase,
+        database: EmbeddingDatabase,
     ) -> None:
         self.embedder = embedder
         self.database = database

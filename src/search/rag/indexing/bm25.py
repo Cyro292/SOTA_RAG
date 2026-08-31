@@ -2,6 +2,8 @@
 
 from collections.abc import Iterable
 
+from tqdm.auto import tqdm
+
 from src.db import BM25sDatabase
 
 from .base import BaseIndexer, IndexRecord
@@ -15,8 +17,8 @@ class BM25Indexer(BaseIndexer):
 
     def index(self, records: Iterable[IndexRecord]) -> int:
         """Store records and their BM25 term lengths."""
-        count = 0
-        for record in records:
+        documents: list[tuple[str, str, dict[str, object] | None]] = []
+        for record in tqdm(records, desc="Indexing BM25", unit="doc"):
             document_id = record.get("id")
             content = record.get("text")
             if not isinstance(document_id, str) or not document_id:
@@ -26,9 +28,9 @@ class BM25Indexer(BaseIndexer):
             metadata = {
                 key: value for key, value in record.items() if key not in {"id", "text"}
             }
-            self.database.index(document_id, content, metadata)
-            count += 1
-        return count
+            documents.append((document_id, content, metadata))
+        self.database.index_many(documents)
+        return len(documents)
 
     def load(self) -> None:
         """Validate that the database's named index exists."""

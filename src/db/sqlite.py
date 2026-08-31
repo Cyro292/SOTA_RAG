@@ -1,16 +1,23 @@
-"""SQLite storage with exhaustive cosine-similarity search."""
+"""SQLite multi-vector storage with exact MaxSim search."""
 
 import json
 import math
 import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, cast
 
-from .base import BaseDatabase, Document, Vector
+from .base import (
+    Document,
+    MultiVector,
+    MultiVectorDatabase,
+    MultiVectorRecord,
+    Vector,
+)
 
 
-class SQLiteDatabase(BaseDatabase):
-    """Store documents and vectors in SQLite for local experiments."""
+class SQLiteDatabase(MultiVectorDatabase):
+    """Persist documents and vectors in SQLite for local experiments."""
 
     def __init__(self, path: str | Path, name: str) -> None:
         if not name:
@@ -29,7 +36,6 @@ class SQLiteDatabase(BaseDatabase):
         columns = self._connection.execute("PRAGMA table_info(documents)").fetchall()
         if columns and not any(row["name"] == "index_name" for row in columns):
             self._connection.execute("ALTER TABLE documents RENAME TO legacy_documents")
-
         self._connection.execute(
             """
             CREATE TABLE IF NOT EXISTS documents (
@@ -57,10 +63,36 @@ class SQLiteDatabase(BaseDatabase):
         document_id: str,
         content: str,
         vector: Vector,
-        metadata: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None,
     ) -> None:
-        """Create or replace a document and its vector."""
-        self._connection.execute(
+        """Create or replace a single-vector document."""
+        self.index_vectors(document_id, content, (vector,), metadata)
+
+    def index_vectors(
+        self,
+        document_id: str,
+        content: str,
+        vectors: MultiVector,
+        metadata: dict[str, Any] | None,
+    ) -> None:
+        """Create or replace a multi-vector document."""
+        self.index_vectors_many(((document_id, content, vectors, metadata),))
+
+    def index_vectors_many(self, records: Iterable[MultiVectorRecord]) -> None:
+        """Create or replace multiple documents in one transaction."""
+        values: list[tuple[str, str, str, str, str]] = []
+        for document_id, content, vectors, metadata in records:
+            self._validate_vectors(vectors)
+            values.append(
+                (
+                    self.name,
+                    document_id,
+                    content,
+                    json.dumps(vectors),
+                    json.dumps(metadata or {}),
+                )
+            )
+        self._connection.executemany(
             """
             INSERT INTO documents (index_name, id, content, vector, metadata)
             VALUES (?, ?, ?, ?, ?)
@@ -69,13 +101,7 @@ class SQLiteDatabase(BaseDatabase):
                 vector = excluded.vector,
                 metadata = excluded.metadata
             """,
-            (
-                self.name,
-                document_id,
-                content,
-                json.dumps(vector),
-                json.dumps(metadata or {}),
-            ),
+            values,
         )
         self._connection.commit()
 
@@ -90,10 +116,20 @@ class SQLiteDatabase(BaseDatabase):
         ).fetchone()
         return self._document(row) if row is not None else None
 
-    def search(self, vector: Vector, limit: int = 5) -> list[Document]:
-        """Return documents ordered by cosine similarity."""
-        if limit < 0:
-            raise ValueError("limit must be non-negative")
+    def search(self, vector: Vector, limit: int) -> list[Document]:
+        """Return documents nearest to a single vector."""
+        return self.search_vectors((vector,), limit, limit)
+
+    def search_vectors(
+        self,
+        vectors: MultiVector,
+        limit: int,
+        token_limit: int,
+    ) -> list[Document]:
+        """Return documents ordered by exact token-level MaxSim."""
+        if limit < 0 or token_limit <= 0:
+            raise ValueError("limit must be non-negative and token_limit must be positive")
+        self._validate_vectors(vectors)
         rows = self._connection.execute(
             """
             SELECT id, content, vector, metadata
@@ -102,21 +138,23 @@ class SQLiteDatabase(BaseDatabase):
             (self.name,),
         ).fetchall()
         ranked = sorted(
-            ((self._cosine(vector, self._vector(row)), row) for row in rows),
+            ((self._maxsim(vectors, self._vectors(row)), row) for row in rows),
             key=lambda item: item[0],
             reverse=True,
         )
         return [self._document(row, score) for score, row in ranked[:limit]]
 
-    def list(self, limit: int | None = None) -> list[Document]:
+    def list(self, limit: int | None) -> list[Document]:
         """Return documents in insertion order."""
         if limit is not None and limit < 0:
             raise ValueError("limit must be non-negative")
-        query = """
+        rows = self._connection.execute(
+            """
             SELECT id, content, vector, metadata
             FROM documents WHERE index_name = ? ORDER BY rowid
-        """
-        rows = self._connection.execute(query, (self.name,)).fetchall()
+            """,
+            (self.name,),
+        ).fetchall()
         selected = rows if limit is None else rows[:limit]
         return [self._document(row) for row in selected]
 
@@ -149,16 +187,21 @@ class SQLiteDatabase(BaseDatabase):
         self._connection.close()
 
     @staticmethod
-    def _vector(row: sqlite3.Row) -> Vector:
-        values = cast(list[float], json.loads(cast(str, row["vector"])))
-        return tuple(float(value) for value in values)
+    def _vectors(row: sqlite3.Row) -> MultiVector:
+        values = cast(list[Any], json.loads(cast(str, row["vector"])))
+        if values and isinstance(values[0], (int, float)):
+            return (tuple(float(value) for value in values),)
+        return tuple(
+            tuple(float(value) for value in cast(list[Any], vector))
+            for vector in values
+        )
 
     @classmethod
     def _document(cls, row: sqlite3.Row, score: float | None = None) -> Document:
         document: Document = {
             "id": cast(str, row["id"]),
             "content": cast(str, row["content"]),
-            "vector": cls._vector(row),
+            "vectors": cls._vectors(row),
             "metadata": cast(dict[str, Any], json.loads(cast(str, row["metadata"]))),
         }
         if score is not None:
@@ -166,9 +209,23 @@ class SQLiteDatabase(BaseDatabase):
         return document
 
     @staticmethod
-    def _cosine(left: Vector, right: Vector) -> float:
-        if len(left) != len(right):
+    def _validate_vectors(vectors: MultiVector) -> None:
+        if not vectors or not vectors[0]:
+            raise ValueError("at least one non-empty vector is required")
+        if len({len(vector) for vector in vectors}) != 1:
+            raise ValueError("all vectors must have equal dimensions")
+
+    @classmethod
+    def _maxsim(cls, query: MultiVector, document: MultiVector) -> float:
+        if len(query[0]) != len(document[0]):
             raise ValueError("stored and query vectors must have equal dimensions")
+        return sum(
+            max(cls._cosine(query_vector, document_vector) for document_vector in document)
+            for query_vector in query
+        )
+
+    @staticmethod
+    def _cosine(left: Vector, right: Vector) -> float:
         left_norm = math.sqrt(sum(value * value for value in left))
         right_norm = math.sqrt(sum(value * value for value in right))
         if left_norm == 0 or right_norm == 0:

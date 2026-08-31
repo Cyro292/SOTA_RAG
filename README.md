@@ -2,10 +2,11 @@
 
 A research workspace for implementing and comparing retrieval-augmented generation (RAG) techniques.
 
-The current baseline provides three local retrieval methods behind shared indexing, retrieval, and database interfaces:
+The current baseline provides four local retrieval methods behind shared indexing, retrieval, and database interfaces:
 
 - Semantic retrieval with Hugging Face sentence embeddings and cosine similarity.
 - HyDE retrieval with a generated hypothetical document and semantic search.
+- ColBERTv2 retrieval with token-level embeddings and late-interaction MaxSim.
 - Lexical retrieval with BM25 scoring and no embedding model.
 
 ## Project Structure
@@ -37,6 +38,22 @@ python -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 ```
+
+## Database Capabilities
+
+Database contracts are layered by retrieval capability:
+
+```text
+BaseDatabase
+├── BM25sDatabase
+└── EmbeddingDatabase
+    └── MultiVectorDatabase
+        ├── SQLiteDatabase
+        ├── FaissDatabase
+        └── FaissIVFPQDatabase
+```
+
+`EmbeddingDatabase` supports ordinary single-vector search. `MultiVectorDatabase` additionally stores multiple token vectors per document and ranks multi-vector queries with MaxSim, while remaining compatible with the single-vector naive and HyDE pipelines.
 
 ## Retrieval Methods
 
@@ -83,6 +100,22 @@ from src.search.rag import get_bm25_naive
 
 indexer, retriever = get_bm25_naive("example-bm25")
 ```
+
+### ColBERTv2 Retrieval
+
+ColBERTv2 encodes each document and query as multiple 128-dimensional token vectors. The ColBERTv2 indexer stores document token vectors in a `MultiVectorDatabase`; the retriever performs FAISS token candidate discovery followed by exact MaxSim ranking.
+
+```python
+from src.db import FaissDatabase
+from src.search.embeddings import ColBERTv2Embedder
+from src.search.rag import get_colbertv2_rag
+
+database = FaissDatabase("indices/colbertv2.faiss", "example-colbertv2")
+embedder = ColBERTv2Embedder("colbert-ir/colbertv2.0", 32, 180, "cpu", 1)
+indexer, retriever = get_colbertv2_rag(embedder, database, 128, 64)
+```
+
+On macOS, use `SQLiteDatabase` for ColBERTv2 if the installed PyTorch and FAISS wheels report an OpenMP duplicate-runtime error. The benchmark script defaults to SQLite exact MaxSim for this reason; FAISS flat and IVF-PQ remain available on compatible environments.
 
 ## Persistent Named Indexes
 
